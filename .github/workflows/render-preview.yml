@@ -14,15 +14,40 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Check engine files
+        run: |
+          if [ -f core/render/video.mjs ] && [ -f styles/tilt-shift/demo/main.js ]; then
+            root=.
+          elif [ -f lemo-opuscar-main/core/render/video.mjs ] && [ -f lemo-opuscar-main/styles/tilt-shift/demo/main.js ]; then
+            root=lemo-opuscar-main
+          else
+            echo "::error::Original Lemo-Opuscar source not found. Upload core/ and styles/ from the original ZIP."
+            exit 1
+          fi
+          echo "LEMO_ROOT=$root" >> "$GITHUB_ENV"
+          if [ ! -f "$root/package.json" ]; then
+            cp package.json "$root/package.json"
+          fi
+          if [ ! -f "$root/package-lock.json" ] && [ "$root" != . ] && cmp -s package.json "$root/package.json"; then
+            cp package-lock.json "$root/package-lock.json"
+          fi
+          echo "Engine root: $root"
+          ls -l "$root"/package*.json
       - name: Install rendering dependencies
         run: |
-          npm ci
+          cd "$LEMO_ROOT"
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
           node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           sh styles/tilt-shift/demo/tools/fonts.sh
       - name: Prepare vertical short demo
         run: |
+          cd "$LEMO_ROOT"
           python3 - <<'PY'
           from pathlib import Path
           p=Path('styles/tilt-shift/demo/main.js')
@@ -47,12 +72,13 @@ jobs:
           PY
       - name: Render using original engine
         run: |
+          cd "$LEMO_ROOT"
           mkdir -p output
           node core/render/video.mjs styles/tilt-shift/demo --size 540x960 --fps 24 --workers 1 --q 'noev&nohud&noao&t=9' --out output/lemo-3d-preview.mp4
           ffprobe -v error -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames:format=duration -of json output/lemo-3d-preview.mp4
-          ffmpeg -v error -i output/lemo-3d-preview.mp4 -ss 2 -frames:v 1 output/preview.jpg
+          ffmpeg -y -v error -ss 2 -i output/lemo-3d-preview.mp4 -frames:v 1 output/preview.jpg
       - uses: actions/upload-artifact@v4
         with:
           name: lemo-3d-preview
-          path: output/
+          path: ${{ env.LEMO_ROOT }}/output/
           if-no-files-found: error
