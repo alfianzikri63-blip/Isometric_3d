@@ -1,0 +1,97 @@
+name: Isometric 3D V1.5 - Multi Scene Production
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        options: [review, preview, fast, quality]
+        default: review
+        required: true
+      request:
+        description: 'JSON request in extracted skill (default) or repo: relative path'
+        type: string
+        default: assets/engine/productions/production.demo.json
+        required: true
+      lighting:
+        type: choice
+        options: [cinematic, baseline]
+        default: cinematic
+        required: true
+permissions:
+  contents: read
+jobs:
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Extract skill ZIP
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/isometric-engine" output/web
+          unzip -q Stylized-Isometric-3D-Cinematic-Director-v1.5.zip -d "$RUNNER_TEMP/isometric-engine"
+          test -f "$RUNNER_TEMP/isometric-engine/assets/engine/web/export_glb.py"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/stylized-blender/4.3.2
+          key: blender-4.3.2-linux-x64-v1
+      - name: Install Blender asset exporter and FFmpeg
+        run: |
+          set -euo pipefail
+          target="$HOME/.cache/stylized-blender/4.3.2"
+          if [[ ! -x "$target/blender" ]]; then
+            tmp="$(mktemp -d)"
+            archive=blender-4.3.2-linux-x64.tar.xz
+            source=https://download.blender.org/release/Blender4.3
+            curl -fLsS --retry 3 "$source/$archive" -o "$tmp/$archive"
+            curl -fLsS --retry 3 "$source/blender-4.3.2.sha256" -o "$tmp/checksums"
+            (cd "$tmp"; grep -F "$archive" checksums | sha256sum -c -)
+            mkdir -p "$target"
+            tar -xf "$tmp/$archive" -C "$target" --strip-components=1
+          fi
+          echo "$target" >> "$GITHUB_PATH"
+          command -v ffmpeg || { sudo apt-get update; sudo apt-get install -y ffmpeg; }
+      - name: Install Three.js and Chromium
+        working-directory: ${{ runner.temp }}/isometric-engine/assets/engine/web
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install chromium
+      - name: Render production with Three.js and assemble audio
+        timeout-minutes: 24
+        working-directory: ${{ runner.temp }}/isometric-engine
+        env:
+          PROFILE: ${{ inputs.profile }}
+          REQUEST: ${{ inputs.request }}
+          LIGHTING: ${{ inputs.lighting }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/output/web"
+          case "$REQUEST" in
+            repo:*) request="$GITHUB_WORKSPACE/${REQUEST#repo:}" ;;
+            *) request="$PWD/$REQUEST" ;;
+          esac
+          test -f "$request"
+          python assets/engine/web/produce.py "$request" --profile "$PROFILE" --lighting "$LIGHTING" --output "$out" --shot-budget 300
+      - name: Upload production results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isometric-v15-production-${{ github.run_id }}
+          path: |
+            output/web/*.json
+            output/web/*.txt
+            output/web/*.jpg
+            output/web/production.mp4
+            output/web/*.srt
+            output/web/shots/**/*.mp4
+            output/web/shots/**/*.jpg
+            output/web/shots/**/*.json
+            output/web/recipes/*.json
+          retention-days: 30
+          if-no-files-found: warn
