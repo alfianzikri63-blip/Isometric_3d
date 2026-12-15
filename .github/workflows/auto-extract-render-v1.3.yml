@@ -1,0 +1,119 @@
+name: Isometric 3D V1.3 - Auto Extract & Render
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [plan, prepare, still, preview, render]
+        default: preview
+        required: true
+      request:
+        description: JSON request path from repository root
+        type: string
+        default: assets/engine/productions/factory.preview.json
+        required: true
+      profile:
+        type: choice
+        options: [preview, review, fast, quality]
+        default: review
+        required: true
+      renderer:
+        type: choice
+        options: [eevee, cycles]
+        default: eevee
+        required: true
+      jobs:
+        type: choice
+        options: ['1', '2', '4']
+        default: '1'
+        required: true
+permissions:
+  contents: read
+jobs:
+  studio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract skill ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Stylized-Isometric-3D-Cinematic-Director-v1.3.zip"
+          test -f "$archive" || { echo "Missing ZIP: $archive"; exit 1; }
+          target="$RUNNER_TEMP/isometric-engine"
+          mkdir -p "$target"
+          unzip -q "$archive" -d "$target"
+          test -f "$target/assets/engine/studio.py"
+          test -f "$target/assets/engine/productions/factory.preview.json"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libx11-6 libxi6 libxrender1 libxxf86vm1 libsm6 fonts-dejavu-core xvfb xauth mesa-utils libgl1-mesa-dri libegl1 libglx-mesa0
+      - uses: actions/cache@v4
+        if: ${{ inputs.operation != 'plan' }}
+        with:
+          path: ~/.cache/stylized-blender/4.3.2
+          key: blender-4.3.2-linux-x64-v1
+      - name: Install Blender
+        if: ${{ inputs.operation != 'plan' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$HOME/.cache/stylized-blender/4.3.2"
+          if [[ ! -x "$target/blender" ]]; then
+            tmp="$(mktemp -d)"
+            archive=blender-4.3.2-linux-x64.tar.xz
+            source=https://download.blender.org/release/Blender4.3
+            curl -fLsS --retry 3 "$source/$archive" -o "$tmp/$archive"
+            curl -fLsS --retry 3 "$source/blender-4.3.2.sha256" -o "$tmp/checksums"
+            (cd "$tmp"; grep -F "$archive" checksums | sha256sum -c -)
+            mkdir -p "$target"
+            tar -xf "$tmp/$archive" -C "$target" --strip-components=1
+          fi
+          echo "$target" >> "$GITHUB_PATH"
+      - name: Execute requested operation
+        timeout-minutes: ${{ inputs.operation == 'render' && 170 || inputs.renderer == 'cycles' && 60 || 12 }}
+        working-directory: ${{ runner.temp }}/isometric-engine
+        env:
+          OPERATION: ${{ inputs.operation }}
+          REQUEST: ${{ inputs.request }}
+          PROFILE: ${{ inputs.profile }}
+          JOBS: ${{ inputs.jobs }}
+          RENDERER: ${{ inputs.renderer }}
+        run: |
+          set -euo pipefail
+          args=(python assets/engine/studio.py "$OPERATION" "$REQUEST" --profile "$PROFILE" --renderer "$RENDERER" --jobs "$JOBS" --threads 4 --output "$GITHUB_WORKSPACE/output/studio")
+          if [[ "$RENDERER" == eevee && "$OPERATION" != plan ]]; then
+            # CPU-only hosted runner: Mesa software GL is experimental, not a GPU.
+            export LIBGL_ALWAYS_SOFTWARE=1
+            export GALLIUM_DRIVER=llvmpipe
+            export LP_NUM_THREADS=4
+            if [[ "$OPERATION" == preview ]]; then export ISOMETRIC_MAX_RENDER_SECONDS=360; fi
+            xvfb-run -a -s '-screen 0 1280x1024x24' bash -c 'glxinfo -B; exec "$@"' bash "${args[@]}"
+          else
+            "${args[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isometric-v13-${{ inputs.renderer }}-${{ inputs.operation }}-${{ github.run_id }}
+          path: |
+            output/studio/*.json
+            output/studio/*.png
+            output/studio/*.mp4
+            output/studio/*.srt
+            output/studio/recipes/*.json
+            output/studio/cache/**/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.operation == 'prepare' }}
+        with:
+          name: isometric-studio-blends-${{ github.run_id }}
+          path: output/studio/blends/*.blend
+          retention-days: 30
+          if-no-files-found: error
