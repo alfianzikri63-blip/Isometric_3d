@@ -1,0 +1,96 @@
+name: Isometric 3D V1.4 - Three.js Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        options: [review, preview, fast, quality]
+        default: review
+        required: true
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Extract skill ZIP
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/isometric-engine" output/web
+          unzip -q Stylized-Isometric-3D-Cinematic-Director-v1.4.zip -d "$RUNNER_TEMP/isometric-engine"
+          test -f "$RUNNER_TEMP/isometric-engine/assets/engine/web/export_glb.py"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/stylized-blender/4.3.2
+          key: blender-4.3.2-linux-x64-v1
+      - name: Install Blender asset exporter and FFmpeg
+        run: |
+          set -euo pipefail
+          target="$HOME/.cache/stylized-blender/4.3.2"
+          if [[ ! -x "$target/blender" ]]; then
+            tmp="$(mktemp -d)"
+            archive=blender-4.3.2-linux-x64.tar.xz
+            source=https://download.blender.org/release/Blender4.3
+            curl -fLsS --retry 3 "$source/$archive" -o "$tmp/$archive"
+            curl -fLsS --retry 3 "$source/blender-4.3.2.sha256" -o "$tmp/checksums"
+            (cd "$tmp"; grep -F "$archive" checksums | sha256sum -c -)
+            mkdir -p "$target"
+            tar -xf "$tmp/$archive" -C "$target" --strip-components=1
+          fi
+          echo "$target" >> "$GITHUB_PATH"
+          command -v ffmpeg || { sudo apt-get update; sudo apt-get install -y ffmpeg; }
+      - name: Prepare original factory scene and export GLB
+        timeout-minutes: 4
+        working-directory: ${{ runner.temp }}/isometric-engine
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/output/web"
+          start=$(date +%s)
+          python assets/engine/studio.py prepare assets/engine/productions/factory.preview.json --profile "$PROFILE" --renderer cycles --output "$out" --jobs 1 --threads 4
+          blender -b "$out/blends/shot-001.blend" --disable-autoexec --python-exit-code 1 --python assets/engine/web/export_glb.py -- --output "$out/scene.glb" --report "$out/export-report.json"
+          echo "Build and GLB export seconds: $(($(date +%s)-start))" | tee "$out/prepare-time.txt"
+      - name: Install Three.js and Chromium
+        working-directory: ${{ runner.temp }}/isometric-engine/assets/engine/web
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install chromium
+      - name: Render 120 frames using Three.js
+        timeout-minutes: 6
+        working-directory: ${{ runner.temp }}/isometric-engine/assets/engine/web
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/output/web"
+          node render.mjs "$out/recipes/shot-001.json" "$out/scene.glb" "$out" 240
+          ffprobe -v error -show_streams -show_format -of json "$out/preview.mp4" > "$out/ffprobe.json"
+          ffmpeg -v error -xerror -i "$out/preview.mp4" -f null -
+          python - "$out" <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); meta=json.loads((p/'ffprobe.json').read_text()); cfg=json.loads((p/'recipes/shot-001.json').read_text())
+          v=next(s for s in meta['streams'] if s['codec_type']=='video')
+          assert (v['width'],v['height'])==(cfg['width'],cfg['height'])
+          assert int(v['nb_frames'])==round(cfg['seconds']*cfg['fps'])
+          print('Video QC passed')
+          PY
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isometric-v14-three-preview-${{ github.run_id }}
+          path: |
+            output/web/*.json
+            output/web/*.txt
+            output/web/*.jpg
+            output/web/preview*.mp4
+            output/web/recipes/*.json
+          retention-days: 30
+          if-no-files-found: warn
