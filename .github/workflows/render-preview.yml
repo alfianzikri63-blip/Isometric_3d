@@ -1,0 +1,58 @@
+name: Lemo 3D Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LEMO_ANGLE: swiftshader
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install rendering dependencies
+        run: |
+          npm ci
+          node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          sh styles/tilt-shift/demo/tools/fonts.sh
+      - name: Prepare vertical short demo
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('styles/tilt-shift/demo/main.js')
+          s=p.read_text()
+          changes={
+            'const W = 1920, H = 1080, QS': 'const W = 540, H = 960, QS',
+            'ssaa: 2, ao:': 'ssaa: 1, ao:',
+            'window.render = render; window.DUR = DUR;': 'window.render = t => render(9 + t); window.DUR = 5;',
+          }
+          for old,new in changes.items():
+            assert s.count(old)==1, old
+            s=s.replace(old,new)
+          p.write_text(s)
+          p=Path('styles/tilt-shift/demo/index.html')
+          s=p.read_text()
+          assert 'width="1920" height="1080"' in s
+          p.write_text(s.replace('width="1920" height="1080"','width="540" height="960"'))
+          p=Path('core/render/browser.mjs')
+          s=p.read_text()
+          assert "'--enable-gpu'" in s
+          p.write_text(s.replace("'--enable-gpu'", "'--enable-gpu', '--enable-unsafe-swiftshader'"))
+          PY
+      - name: Render using original engine
+        run: |
+          mkdir -p output
+          node core/render/video.mjs styles/tilt-shift/demo --size 540x960 --fps 24 --workers 1 --q 'noev&nohud&noao&t=9' --out output/lemo-3d-preview.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames:format=duration -of json output/lemo-3d-preview.mp4
+          ffmpeg -v error -i output/lemo-3d-preview.mp4 -ss 2 -frames:v 1 output/preview.jpg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lemo-3d-preview
+          path: output/
+          if-no-files-found: error
