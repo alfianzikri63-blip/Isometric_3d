@@ -1,0 +1,192 @@
+name: Rain Character - Animation Test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rain-animation.yml']
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful Rain Asset import run ID
+        type: string
+        default: '49501079808'
+        required: true
+permissions:
+  actions: read
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Retrieve existing Rain GLB artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run || '49501079808' }}
+          name: rain-asset-${{ inputs.source_run || '49501079808' }}
+          path: preview-work/input
+      - name: Install matching production renderer
+        working-directory: preview-work
+        run: |
+          set -euo pipefail
+          test -s input/rain.glb
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact three@0.170.0 playwright@1.51.1
+          npx playwright install --with-deps chromium
+      - name: Render pose, walking and facial animation
+        working-directory: preview-work
+        run: |
+          set -euo pipefail
+          mkdir -p results frames
+          cp input/ATTRIBUTION.txt results/
+          cp input/glb-report.json results/
+          command -v espeak-ng >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y espeak-ng; }
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y ffmpeg; }
+          espeak-ng -v id -s 174 -w input/dialogue-raw.wav 'Halo, senang bertemu denganmu.'
+          ffmpeg -hide_banner -loglevel error -y -i input/dialogue-raw.wav -af 'adelay=2000:all=1,apad' -t 5 -ar 24000 -ac 1 -c:a pcm_s16le input/dialogue.wav
+          python3 - <<'PY_AUDIO'
+          import wave, array, json, math
+          with wave.open('input/dialogue.wav','rb') as w:
+              rate=w.getframerate(); samples=array.array('h',w.readframes(w.getnframes()))
+          values=[]
+          for i in range(120):
+              data=samples[round(i*rate/24):round((i+1)*rate/24)]
+              values.append(min(1., math.sqrt(sum(x*x for x in data)/max(1,len(data)))/4200))
+          json.dump(values,open('input/envelope.json','w'))
+          PY_AUDIO
+          cat > index.html <<'HTML'
+          <!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#252a34;overflow:hidden}canvas{display:block}</style></head><body>
+          <script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+          <script type="module">
+          import * as THREE from 'three';
+          import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+          import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+          window.previewError=null;
+          async function main(){
+            const renderer=new THREE.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});
+            renderer.setSize(540,960);renderer.setPixelRatio(1);renderer.outputColorSpace=THREE.SRGBColorSpace;
+            renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.0;
+            renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+            document.body.appendChild(renderer.domElement);
+            const scene=new THREE.Scene();scene.background=new THREE.Color(0x262c37);
+            const pmrem=new THREE.PMREMGenerator(renderer);const room=new RoomEnvironment();
+            const env=pmrem.fromScene(room,0.04);scene.environment=env.texture;scene.environmentIntensity=0.65;room.dispose();pmrem.dispose();
+            scene.add(new THREE.HemisphereLight(0xe7efff,0x6d5748,0.65));
+            function light(color,intensity,x,y,z,shadow=false){const l=new THREE.DirectionalLight(color,intensity);l.position.set(x,y,z);l.target.position.set(0,1,0);scene.add(l,l.target);if(shadow){l.castShadow=true;l.shadow.mapSize.set(1024,1024);l.shadow.camera.left=-2.5;l.shadow.camera.right=2.5;l.shadow.camera.top=2.5;l.shadow.camera.bottom=-2.5;l.shadow.camera.far=15;l.shadow.normalBias=0.015;}return l;}
+            light(0xffdfc3,2.7,3,4,4,true);light(0xc2daff,.85,-3,2.5,3);light(0xffedcf,2.4,1,3,-4);
+            const gltf=await new GLTFLoader().loadAsync('/input/rain.glb');
+            const model=gltf.scene;scene.add(model);model.updateMatrixWorld(true);
+            let meshes=0,skinned=0,bones=new Set(),morphs=[];
+            model.traverse(o=>{if(o.isMesh){meshes++;o.castShadow=true;o.receiveShadow=true;if(o.isSkinnedMesh){skinned++;o.skeleton.bones.forEach(b=>bones.add(b.uuid));}if(o.morphTargetDictionary)morphs.push({mesh:o.name,targets:Object.keys(o.morphTargetDictionary)});}});
+            const raw=new THREE.Box3().setFromObject(model,true),size=raw.getSize(new THREE.Vector3()),center=raw.getCenter(new THREE.Vector3());
+            if(!skinned||!Number.isFinite(size.y)||size.y<1e-5||raw.isEmpty())throw new Error('Invalid visible model bounds or skinning');
+            const scale=1.8/size.y;const wrapper=new THREE.Group();scene.add(wrapper);wrapper.add(model);wrapper.scale.setScalar(scale);wrapper.position.set(-center.x*scale,-raw.min.y*scale,-center.z*scale);wrapper.updateMatrixWorld(true);
+            const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.MeshStandardMaterial({color:0x424754,roughness:.9}));floor.rotation.x=-Math.PI/2;floor.position.y=-.025;floor.receiveShadow=true;scene.add(floor);
+            const allBones=new Map(), rest=new Map(), materials=[];
+            model.traverse(o=>{if(o.isBone){allBones.set(o.name,o);rest.set(o.uuid,o.quaternion.clone());}if(o.isMesh){materials.push({mesh:o.name,materials:[o.material].flat().map(m=>({name:m.name,type:m.type,map:!!m.map,opacity:m.opacity,transparent:m.transparent}))});if(/eye[_-]?cornea/i.test(o.name)){o.visible=false;}}});
+            // Discover actual deform-bone names from the asset, not a generic Mixamo skeleton.
+            const nameNorm=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'');
+            const byKind={upper:['upperarm','armupper','uparm'],lower:['forearm','lowerarm','armlower'],thigh:['thigh','upperleg','legupper'],shin:['shin','calf','lowerleg','leglower'],head:['head'],jaw:['jaw']};
+            function pick(kind,side=null){
+              const keys=byKind[kind];
+              return [...allBones.values()].map(b=>{
+                const n=b.name.toLowerCase(), nn=nameNorm(n); const sideOK=!side||new RegExp('(?:[._ -]'+side+'(?:[._ -]|$)|'+(side==='l'?'left':'right')+')','i').test(n);
+                if(!sideOK||!keys.some(k=>nn.includes(k))||/(?:^|[._-])(ik|mch|org|ctrl|tgt|pole|target|helper|mechanism)(?:[._-]|$)/i.test(n))return null;
+                let score=/^def[._-]/i.test(n)?50:0;
+                if(/(?:twist|roll|stretch|end|tip|extra|corrective)/i.test(n))score-=60;
+                if(/(?:[._-](?:00[2-9]|0[2-9]|[2-9]))(?:[._-]|$)/.test(n))score-=20;
+                if(keys.some(k=>nn===k+(side||'')||nn==='def'+k+(side||'')))score+=100;
+                if(/(?:[._-]0?1)(?:[._-]|$)/.test(n))score+=5;
+                return {b,score};
+              }).filter(Boolean).sort((a,b)=>b.score-a.score||a.b.name.localeCompare(b.b.name))[0]?.b||null;
+            }
+            const rig={};for(const side of ['l','r'])for(const k of ['upper','lower','thigh','shin'])rig[k+'_'+side]=pick(k,side);rig.head=pick('head');rig.jaw=pick('jaw');
+            const pos=b=>b.getWorldPosition(new THREE.Vector3());
+            const isAncestor=(a,b)=>{for(let p=b?.parent;p;p=p.parent)if(p===a)return true;return false;};
+            const mapped=Object.fromEntries(Object.entries(rig).map(([k,b])=>[k,b?.name||null]));
+            const poseIssues=[];
+            for(const side of ['l','r']){if(!rig['upper_'+side]||!rig['lower_'+side]||!isAncestor(rig['upper_'+side],rig['lower_'+side]))poseIssues.push('Arm chain not mapped: '+side);}
+            const envelope=await fetch('/input/envelope.json').then(r=>r.json());
+            const appliedMorphs=new Set();
+            function morph(name,value){model.traverse(o=>{const idx=o.morphTargetDictionary?.[name];if(idx!==undefined){o.morphTargetInfluences[idx]=value;appliedMorphs.add(name);}});}
+            function restore(){for(const b of allBones.values())b.quaternion.copy(rest.get(b.uuid));model.updateMatrixWorld(true);}
+            // Rotate upper arm in world coordinates toward the hip, retaining original joint roll.
+            function aim(b,child,target){if(!b||!child)return;model.updateMatrixWorld(true);const v=pos(child).sub(pos(b));if(v.lengthSq()<1e-10)return;const q=new THREE.Quaternion().setFromUnitVectors(v.normalize(),target.clone().normalize());const p=b.parent.getWorldQuaternion(new THREE.Quaternion());b.quaternion.premultiply(p.clone().invert().multiply(q).multiply(p));model.updateMatrixWorld(true);}
+            function worldRotate(b,axis,angle){if(!b)return;const p=b.parent.getWorldQuaternion(new THREE.Quaternion());const q=new THREE.Quaternion().setFromAxisAngle(axis,angle);b.quaternion.premultiply(p.clone().invert().multiply(q).multiply(p));model.updateMatrixWorld(true);}
+            const axX=new THREE.Vector3(1,0,0),axY=new THREE.Vector3(0,1,0);
+            const baseY=wrapper.position.y;
+            function pose(t,frame){restore();const walk=Math.min(1,Math.max(0,(2.0-t)*3));const stride=Math.sin(t*2*Math.PI*1.15)*walk;
+              wrapper.position.y=baseY+.014*Math.abs(stride);wrapper.updateMatrixWorld(true);
+              for(const [i,side] of ['l','r'].entries()){
+                const upper=rig['upper_'+side],lower=rig['lower_'+side];const sign=i===0?1:-1;
+                if(upper&&lower&&isAncestor(upper,lower)){
+                  const current=pos(lower).sub(pos(upper));const outward=Math.sign(current.x)||sign;
+                  aim(upper,lower,new THREE.Vector3(outward*.17,-1,.10+sign*.25*stride));
+                  worldRotate(lower,axX,-.12-.17*Math.max(0,sign*stride));
+                }
+                if(rig['thigh_'+side]&&rig['shin_'+side]&&isAncestor(rig['thigh_'+side],rig['shin_'+side])){
+                  worldRotate(rig['thigh_'+side],axX,sign*.22*stride);
+                  worldRotate(rig['shin_'+side],axX,-.26*Math.max(0,sign*stride));
+                }
+              }
+              worldRotate(rig.head,axY,.07*Math.sin(t*2));
+              const blink=Math.max(...[.85,2.8,4.4].map(c=>Math.max(0,1-Math.abs(t-c)/.11)));
+              const talk=envelope[frame]||0;const smile=.15+.3*Math.min(1,Math.max(0,(t-1.6)*2));
+              morph('EyelidsClose.L',blink);morph('EyelidsClose.R',blink);morph('Smile.L',smile);morph('Smile.R',smile);morph('LipsWide.L',talk*.15);morph('LipsWide.R',talk*.15);
+              if(rig.jaw)worldRotate(rig.jaw,axX,talk*.14);
+              model.updateMatrixWorld(true);
+            }
+            const camera=new THREE.PerspectiveCamera(35,540/960,.03,250);
+            const extent=Math.max(size.x,size.z)*scale;
+            window.renderFrame=(frame)=>{const t=frame/24;pose(t,frame);const close=t>=2;const a=(close?12-5*(t-2)/3:15-10*t/2)*Math.PI/180;const d=close?1.12:4.2;const y=close?1.53:.93;camera.position.set(Math.sin(a)*d,y+(close?.035:.12),Math.cos(a)*d);camera.lookAt(0,y,0);renderer.render(scene,camera);return true;};
+            window.previewInfo={three:THREE.REVISION,meshes,skinned,bones:bones.size,morphs,animations:gltf.animations.length,rawSize:size.toArray(),normalization:scale,boneNames:[...allBones.keys()],mapped,poseIssues,materials,method:'Deform-bone pose and procedural walk-in-place; audio-amplitude jaw motion, not phoneme lip sync; original cornea mesh hidden for eye material diagnosis.'};
+            window.renderFrame(0);window.previewInfo.appliedMorphs=[...appliedMorphs];window.previewReady=true;
+          }
+          main().catch(e=>{window.previewError=String(e.stack||e);console.error(e);});
+          </script></body></html>
+          HTML
+          cat > preview.mjs <<'JS'
+          import { chromium } from 'playwright';
+          import { writeFile } from 'node:fs/promises';
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+          try {
+            const page=await browser.newPage({viewport:{width:540,height:960},deviceScaleFactor:1});
+            page.on('console',m=>console.log('browser:',m.type(),m.text()));page.on('pageerror',e=>console.error('page error:',e.message));
+            await page.goto('http://127.0.0.1:8765/',{waitUntil:'load',timeout:60000});
+            await page.waitForFunction(()=>window.previewReady||window.previewError,{},{timeout:180000});
+            const error=await page.evaluate(()=>window.previewError);if(error)throw Error(error);
+            const info=await page.evaluate(()=>window.previewInfo);
+            await writeFile('results/preview-report.json',JSON.stringify(info,null,2));
+            // Diagnostic stills are captured even if bone mapping is incomplete.
+            for(const frame of [0,24,60,68,96]){
+              await page.evaluate(f=>window.renderFrame(f),frame);await page.locator('canvas').screenshot({path:`results/pose-${String(frame).padStart(3,'0')}.jpg`,type:'jpeg',quality:92,timeout:60000});
+            }
+            if(info.poseIssues.length)throw Error('Arm mapping requires correction: '+info.poseIssues.join('; '));
+            for(let frame=0;frame<120;frame++){
+              await page.evaluate(f=>window.renderFrame(f),frame);
+              await page.locator('canvas').screenshot({path:`frames/${String(frame).padStart(4,'0')}.jpg`,type:'jpeg',quality:92,timeout:60000});
+              if(frame%24===0)console.log('Rendered frame',frame);
+            }
+            console.log('Animation frames completed');
+          } finally {await browser.close();}
+          JS
+          python3 -m http.server 8765 --bind 127.0.0.1 >results/server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi; sleep 1; done
+          node preview.mjs 2>&1 | tee results/render.log
+          test "$(find frames -name '*.jpg' | wc -l)" -eq 120
+          ffmpeg -hide_banner -loglevel error -y -framerate 24 -i frames/%04d.jpg -i input/dialogue.wav -c:v libx264 -pix_fmt yuv420p -crf 20 -preset fast -c:a aac -b:a 96k -t 5 -movflags +faststart results/rain-animation.mp4
+          ffprobe -v error -show_format -show_streams -of json results/rain-animation.mp4 > results/video-report.json
+          ffmpeg -v error -i results/rain-animation.mp4 -f null -
+      - name: Upload animation and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rain-animation-${{ github.run_id }}
+          path: preview-work/results/
+          retention-days: 30
+          if-no-files-found: warn
