@@ -86,64 +86,69 @@ jobs:
             const scale=1.8/size.y;const wrapper=new THREE.Group();scene.add(wrapper);wrapper.add(model);wrapper.scale.setScalar(scale);wrapper.position.set(-center.x*scale,-raw.min.y*scale,-center.z*scale);wrapper.updateMatrixWorld(true);
             const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.MeshStandardMaterial({color:0x424754,roughness:.9}));floor.rotation.x=-Math.PI/2;floor.position.y=-.025;floor.receiveShadow=true;scene.add(floor);
             const allBones=new Map(), rest=new Map(), materials=[];
-            model.traverse(o=>{if(o.isBone){allBones.set(o.name,o);rest.set(o.uuid,o.quaternion.clone());}if(o.isMesh){materials.push({mesh:o.name,materials:[o.material].flat().map(m=>({name:m.name,type:m.type,map:!!m.map,opacity:m.opacity,transparent:m.transparent}))});if(/eye[_-]?cornea/i.test(o.name)){o.visible=false;}}});
-            // Discover actual deform-bone names from the asset, not a generic Mixamo skeleton.
-            const nameNorm=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'');
-            const byKind={upper:['upperarm','armupper','uparm'],lower:['forearm','lowerarm','armlower'],thigh:['thigh','upperleg','legupper'],shin:['shin','calf','lowerleg','leglower'],head:['head'],jaw:['jaw']};
-            function pick(kind,side=null){
-              const keys=byKind[kind];
-              return [...allBones.values()].map(b=>{
-                const n=b.name.toLowerCase(), nn=nameNorm(n); const sideOK=!side||new RegExp('(?:[._ -]'+side+'(?:[._ -]|$)|'+(side==='l'?'left':'right')+')','i').test(n);
-                if(!sideOK||!keys.some(k=>nn.includes(k))||/(?:^|[._-])(ik|mch|org|ctrl|tgt|pole|target|helper|mechanism)(?:[._-]|$)/i.test(n))return null;
-                let score=/^def[._-]/i.test(n)?50:0;
-                if(/(?:twist|roll|stretch|end|tip|extra|corrective)/i.test(n))score-=60;
-                if(/(?:[._-](?:00[2-9]|0[2-9]|[2-9]))(?:[._-]|$)/.test(n))score-=20;
-                if(keys.some(k=>nn===k+(side||'')||nn==='def'+k+(side||'')))score+=100;
-                if(/(?:[._-]0?1)(?:[._-]|$)/.test(n))score+=5;
-                return {b,score};
-              }).filter(Boolean).sort((a,b)=>b.score-a.score||a.b.name.localeCompare(b.b.name))[0]?.b||null;
+            model.traverse(o=>{if(o.isBone){allBones.set(o.name,o);rest.set(o.uuid,{p:o.position.clone(),q:o.quaternion.clone(),s:o.scale.clone()});}if(o.isMesh){materials.push({mesh:o.name,materials:[o.material].flat().map(m=>({name:m.name,type:m.type,map:!!m.map,opacity:m.opacity,transparent:m.transparent}))});if(/eye[_-]?(?:cornea|dots)/i.test(o.name)){o.visible=false;}}});
+            // Rain CloudRig export has separate deform roots, not a conventional FK chain.
+            const bone=(name)=>allBones.get(name)||null;
+            const rig={},groups={},poseIssues=[];
+            for(const side of ['l','r']){
+              const S=side.toUpperCase();
+              for(const [key,name] of Object.entries({upper:'Upperarm1',lower:'Forearm1',hand:'Hand',thigh:'Thigh1',shin:'Shin1',foot:'Foot',toe:'Toe'})){
+                rig[key+'_'+side]=bone('DEF-'+name+S);
+                if(!rig[key+'_'+side])poseIssues.push('Missing exact Rain bone DEF-'+name+S);
+              }
+              const get=names=>names.map(n=>bone('DEF-'+n+S)).filter(Boolean);
+              groups[side]={
+                shoulder:get(['Upperarm1','Forearm1','Hand','COR-Upperarm_Bot','COR-Upperarm_Top','COR-Upperarm_Front']),
+                elbow:get(['Forearm1','Hand','COR-Upperarm_Bot']),
+                hip:get(['Thigh1','Shin1','Foot','Toe','COR-Thigh_Back','COR-Shin_Top','COR-Shin_Bot','COR-ShinCap']),
+                knee:get(['Shin1','Foot','Toe','COR-Shin_Top','COR-Shin_Bot','COR-ShinCap'])
+              };
             }
-            const rig={};for(const side of ['l','r'])for(const k of ['upper','lower','thigh','shin'])rig[k+'_'+side]=pick(k,side);rig.head=pick('head');rig.jaw=pick('jaw');
+            rig.head=bone('DEF-Head');rig.jaw=bone('DEF-Jaw');
+            const mapped=Object.fromEntries(Object.entries(rig).map(([k,b])=>[k,b?.name||null]));
             const pos=b=>b.getWorldPosition(new THREE.Vector3());
             const isAncestor=(a,b)=>{for(let p=b?.parent;p;p=p.parent)if(p===a)return true;return false;};
-            const mapped=Object.fromEntries(Object.entries(rig).map(([k,b])=>[k,b?.name||null]));
-            const poseIssues=[];
-            for(const side of ['l','r']){if(!rig['upper_'+side]||!rig['lower_'+side]||!isAncestor(rig['upper_'+side],rig['lower_'+side]))poseIssues.push('Arm chain not mapped: '+side);}
             const envelope=await fetch('/input/envelope.json').then(r=>r.json());
             const appliedMorphs=new Set();
             function morph(name,value){model.traverse(o=>{const idx=o.morphTargetDictionary?.[name];if(idx!==undefined){o.morphTargetInfluences[idx]=value;appliedMorphs.add(name);}});}
-            function restore(){for(const b of allBones.values())b.quaternion.copy(rest.get(b.uuid));model.updateMatrixWorld(true);}
-            // Rotate upper arm in world coordinates toward the hip, retaining original joint roll.
-            function aim(b,child,target){if(!b||!child)return;model.updateMatrixWorld(true);const v=pos(child).sub(pos(b));if(v.lengthSq()<1e-10)return;const q=new THREE.Quaternion().setFromUnitVectors(v.normalize(),target.clone().normalize());const p=b.parent.getWorldQuaternion(new THREE.Quaternion());b.quaternion.premultiply(p.clone().invert().multiply(q).multiply(p));model.updateMatrixWorld(true);}
-            function worldRotate(b,axis,angle){if(!b)return;const p=b.parent.getWorldQuaternion(new THREE.Quaternion());const q=new THREE.Quaternion().setFromAxisAngle(axis,angle);b.quaternion.premultiply(p.clone().invert().multiply(q).multiply(p));model.updateMatrixWorld(true);}
-            const axX=new THREE.Vector3(1,0,0),axY=new THREE.Vector3(0,1,0);
+            function restore(){for(const b of allBones.values()){const r=rest.get(b.uuid);b.position.copy(r.p);b.quaternion.copy(r.q);b.scale.copy(r.s);}wrapper.updateMatrixWorld(true);}
+            // Apply one world-space pivot rotation to independent roots, including translation.
+            // Descendants already inherit it; never rotate them twice.
+            function pivotGroup(group,pivot,q){
+              const roots=[...new Set(group)].filter(b=>!group.some(a=>a!==b&&isAncestor(a,b)));
+              wrapper.updateMatrixWorld(true);
+              const delta=new THREE.Matrix4().makeTranslation(pivot.x,pivot.y,pivot.z).multiply(new THREE.Matrix4().makeRotationFromQuaternion(q)).multiply(new THREE.Matrix4().makeTranslation(-pivot.x,-pivot.y,-pivot.z));
+              const desired=roots.map(b=>({b,m:delta.clone().multiply(b.matrixWorld)}));
+              for(const {b,m} of desired){const local=b.parent.matrixWorld.clone().invert().multiply(m);local.decompose(b.position,b.quaternion,b.scale);}
+              wrapper.updateMatrixWorld(true);
+            }
+            function aimGroup(group,b,child,target){const v=pos(child).sub(pos(b));if(v.lengthSq()<1e-10)return;const q=new THREE.Quaternion().setFromUnitVectors(v.normalize(),target.clone().normalize());pivotGroup(group,pos(b),q);}
+            const axX=new THREE.Vector3(1,0,0);
+            function turn(group,b,angle){pivotGroup(group,pos(b),new THREE.Quaternion().setFromAxisAngle(axX,angle));}
             const baseY=wrapper.position.y;
             function pose(t,frame){restore();const walk=Math.min(1,Math.max(0,(2.0-t)*3));const stride=Math.sin(t*2*Math.PI*1.15)*walk;
-              wrapper.position.y=baseY+.014*Math.abs(stride);wrapper.updateMatrixWorld(true);
-              for(const [i,side] of ['l','r'].entries()){
-                const upper=rig['upper_'+side],lower=rig['lower_'+side];const sign=i===0?1:-1;
-                if(upper&&lower&&isAncestor(upper,lower)){
-                  const current=pos(lower).sub(pos(upper));const outward=Math.sign(current.x)||sign;
-                  aim(upper,lower,new THREE.Vector3(outward*.17,-1,.10+sign*.25*stride));
-                  worldRotate(lower,axX,-.12-.17*Math.max(0,sign*stride));
-                }
-                if(rig['thigh_'+side]&&rig['shin_'+side]&&isAncestor(rig['thigh_'+side],rig['shin_'+side])){
-                  worldRotate(rig['thigh_'+side],axX,sign*.22*stride);
-                  worldRotate(rig['shin_'+side],axX,-.26*Math.max(0,sign*stride));
-                }
+              wrapper.position.y=baseY+.006*Math.abs(stride);wrapper.updateMatrixWorld(true);
+              if(!poseIssues.length)for(const [i,side] of ['l','r'].entries()){
+                const g=groups[side],upper=rig['upper_'+side],lower=rig['lower_'+side],sign=i===0?1:-1;
+                const outward=Math.sign(pos(lower).x-pos(upper).x)||sign;
+                aimGroup(g.shoulder,upper,lower,new THREE.Vector3(outward*.28,-1,.08+sign*.16*stride));
+                turn(g.elbow,lower,-.10-.10*Math.max(0,sign*stride));
+                turn(g.hip,rig['thigh_'+side],sign*.11*stride);
+                turn(g.knee,rig['shin_'+side],-.13*Math.max(0,sign*stride));
               }
-              worldRotate(rig.head,axY,.07*Math.sin(t*2));
               const blink=Math.max(...[.85,2.8,4.4].map(c=>Math.max(0,1-Math.abs(t-c)/.11)));
               const talk=envelope[frame]||0;const smile=.15+.3*Math.min(1,Math.max(0,(t-1.6)*2));
               morph('EyelidsClose.L',blink);morph('EyelidsClose.R',blink);morph('Smile.L',smile);morph('Smile.R',smile);morph('LipsWide.L',talk*.15);morph('LipsWide.R',talk*.15);
-              if(rig.jaw)worldRotate(rig.jaw,axX,talk*.14);
-              model.updateMatrixWorld(true);
+              // The face also contains detached roots. Do not rotate head/jaw alone.
+              // This test uses available lip morphs only, not phoneme-level lip sync.
+              morph('LipsUp.L',talk*.18);morph('LipsUp.R',talk*.18);
+              wrapper.updateMatrixWorld(true);
             }
             const camera=new THREE.PerspectiveCamera(35,540/960,.03,250);
             const extent=Math.max(size.x,size.z)*scale;
-            window.renderFrame=(frame)=>{const t=frame/24;pose(t,frame);const close=t>=2;const a=(close?12-5*(t-2)/3:15-10*t/2)*Math.PI/180;const d=close?1.12:4.2;const y=close?1.53:.93;camera.position.set(Math.sin(a)*d,y+(close?.035:.12),Math.cos(a)*d);camera.lookAt(0,y,0);renderer.render(scene,camera);return true;};
-            window.previewInfo={three:THREE.REVISION,meshes,skinned,bones:bones.size,morphs,animations:gltf.animations.length,rawSize:size.toArray(),normalization:scale,boneNames:[...allBones.keys()],mapped,poseIssues,materials,method:'Deform-bone pose and procedural walk-in-place; audio-amplitude jaw motion, not phoneme lip sync; original cornea mesh hidden for eye material diagnosis.'};
-            window.renderFrame(0);window.previewInfo.appliedMorphs=[...appliedMorphs];window.previewReady=true;
+            window.renderFrame=(frame)=>{const t=frame/24;pose(t,frame);const close=t>=2;const a=(close?12-5*(t-2)/3:15-10*t/2)*Math.PI/180;const d=close?1.35:4.2;const y=close?1.53:.93;camera.position.set(Math.sin(a)*d,y+(close?.035:.12),Math.cos(a)*d);camera.lookAt(0,y,0);renderer.render(scene,camera);return true;};
+            window.previewInfo={three:THREE.REVISION,meshes,skinned,bones:bones.size,morphs,animations:gltf.animations.length,rawSize:size.toArray(),normalization:scale,boneNames:[...allBones.keys()],mapped,poseIssues,materials,method:'Rain-specific grouped world pivot transforms; small walk-in-place test, morph-based face motion; cornea and eye dots hidden for diagnosis. No head/jaw rotation pending full face rig retargeting.',groups:Object.fromEntries(Object.entries(groups).map(([s,g])=>[s,Object.fromEntries(Object.entries(g).map(([k,v])=>[k,v.map(b=>b.name)]))]))};
+            window.renderFrame(0);window.previewInfo.posedJoints=Object.fromEntries(Object.entries(rig).filter(([k,b])=>b).map(([k,b])=>[k,pos(b).toArray()]));window.previewInfo.appliedMorphs=[...appliedMorphs];window.previewReady=true;
           }
           main().catch(e=>{window.previewError=String(e.stack||e);console.error(e);});
           </script></body></html>
